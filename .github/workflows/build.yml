@@ -1,0 +1,36 @@
+name: build
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Android NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install NDK
+        run: |
+          sdkmanager --install "ndk;27.2.12479018" >/dev/null 2>&1 || true
+          ls "$ANDROID_SDK_ROOT/ndk"
+
+      - name: Build libpe_snow.so (arm64-v8a)
+        run: |
+          set -x
+          NDKDIR=$(ls -d "$ANDROID_SDK_ROOT"/ndk/* | head -1)
+          echo "NDK=$NDKDIR"
+          chmod +x scripts/build.sh || true
+          NDK="$NDKDIR" bash scripts/build.sh
+          ls -l build/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libpe_snow-so
+          path: build/libpe_snow.so
+          if-no-files-found: error
