@@ -11,31 +11,31 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Android NDK (direct download, no sdkmanager)
+      - name: Install Android NDK r27c (direct download)
         run: |
           set -e
-          NDK_VER=r27c
-          URL="https://dl.google.com/android/repository/android-ndk-${NDK_VER}-linux.zip"
-          echo "downloading $URL"
+          URL="https://dl.google.com/android/repository/android-ndk-r27c-linux.zip"
           curl -fsSL -o /tmp/ndk.zip "$URL"
-          ls -l /tmp/ndk.zip
           unzip -q /tmp/ndk.zip -d /opt
           NDKDIR=$(ls -d /opt/android-ndk-* | head -1)
           echo "NDK=$NDKDIR"
           echo "NDK=$NDKDIR" >> "$GITHUB_ENV"
-          ls "$NDKDIR/toolchains/llvm/prebuilt/linux-x86_64/bin" | head -20
+          "$NDKDIR/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++" --version
 
       - name: Build libpe_snow.so (arm64-v8a)
         run: |
-          set -x
-          chmod +x scripts/build.sh || true
-          NDK="$NDK" bash scripts/build.sh
+          chmod +x scripts/build.sh
+          NDK="$NDK" bash -x scripts/build.sh 2>&1 | tee build.log
           ls -l build/
-          file build/libpe_snow.so || true
+          sha256sum build/libpe_snow.so | tee sha.txt
 
       - name: Upload artifact
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: libpe_snow-so
-          path: build/libpe_snow.so
-          if-no-files-found: error
+          path: |
+            build/libpe_snow.so
+            build.log
+            sha.txt
+          if-no-files-found: warn

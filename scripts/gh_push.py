@@ -1,6 +1,15 @@
 #!/usr/bin/env python3
-# pe_snow 源码 -> GitHub 仓库 + 触发 Actions 云构建
-import base64, json, os, ssl, sys, time, urllib.request, urllib.error
+"""pe_snow 源码 -> GitHub 仓库 + 触发 Actions 云构建 + 拉回产物
+用法:
+  python3 gh_push.py push      上传源码并触发构建
+  python3 gh_push.py status    看最近一次 run 状态
+  python3 gh_push.py log       取最近一次 run 的日志尾部
+  python3 gh_push.py pull      下载 artifact 解压到 build/
+  python3 gh_push.py all       push + 等完成 + pull
+"""
+import base64, io, json, os, ssl, sys, time, zipfile
+import urllib.request, urllib.error
+from concurrent.futures import ThreadPoolExecutor
 
 TOKEN = os.environ.get("GH_TOKEN", "")
 OWNER = os.environ.get("GH_OWNER", "CK-Studio-Nb")
@@ -13,7 +22,7 @@ CTX.check_hostname = False
 CTX.verify_mode = ssl.CERT_NONE
 
 
-def api(method, path, body=None, raw=False, timeout=60):
+def api(method, path, body=None, timeout=60, raw=False):
     url = path if path.startswith("http") else "https://api.github.com" + path
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, method=method, headers={
@@ -29,28 +38,12 @@ def api(method, path, body=None, raw=False, timeout=60):
             return r.status, (txt if raw else (json.loads(txt) if txt.strip() else {}))
     except urllib.error.HTTPError as e:
         txt = e.read().decode("utf-8", "replace")
-        return e.code, txt[:600]
+        return e.code, txt[:800]
+    except Exception as e:
+        return 0, str(e)
 
 
-def main():
-    if not TOKEN:
-        print("NO_TOKEN")
-        return 1
-
-    # 1) 仓库
-    st, r = api("GET", "/repos/%s/%s" % (OWNER, REPO))
-    if st == 200:
-        print("repo exists:", r.get("full_name"), "default_branch=", r.get("default_branch"))
-    else:
-        st, r = api("POST", "/user/repos", {
-            "name": REPO, "private": False, "auto_init": False,
-            "description": "pe_snow - Android IL2CPP ESP overlay (aarch64)"
-        })
-        print("create repo:", st, (r if st < 300 else str(r)[:300]))
-        if st >= 300:
-            return 1
-
-    # 2) 本地文件
+def collect():
     files = []
     for base, dirs, names in os.walk(ROOT):
         dirs[:] = [d for d in dirs if d not in ("build", ".git", "__pycache__")]
@@ -62,27 +55,34 @@ def main():
             with open(p, "rb") as f:
                 files.append((rel, base64.b64encode(f.read()).decode()))
     files.sort()
-    print("files:", len(files))
-    for rel, _ in files:
-        print("  -", rel)
+    return files
 
-    # 3) Git Data API 提交（一次提交，快）
-    #    先拿默认分支引用；空仓库先落一个文件把 main 分支生出来
+
+def cmd_push():
+    st, r = api("GET", "/repos/%s/%s" % (OWNER, REPO))
+    if st == 200:
+        print("repo exists:", r.get("full_name"))
+    else:
+        st, r = api("POST", "/user/repos", {"name": REPO, "private": False, "auto_init": False})
+        print("create repo:", st)
+        if st >= 300:
+            return 1
+
+    files = collect()
+    print("files:", len(files))
+
     st, ref = api("GET", "/repos/%s/%s/git/ref/heads/%s" % (OWNER, REPO, BRANCH))
-    parent = None
-    base_tree = None
+    parent = base_tree = None
     if st == 200:
         parent = ref["object"]["sha"]
         st2, cm = api("GET", "/repos/%s/%s/git/commits/%s" % (OWNER, REPO, parent))
         if st2 == 200:
             base_tree = cm["tree"]["sha"]
     else:
-        print("empty repo -> seed branch via contents API")
-        seed = api("PUT", "/repos/%s/%s/contents/.gitignore" % (OWNER, REPO), {
+        s, _ = api("PUT", "/repos/%s/%s/contents/.gitignore" % (OWNER, REPO), {
             "message": "init", "branch": BRANCH,
-            "content": base64.b64encode(b"build/\n*.o\n*.tmp\n").decode(),
-        })
-        print("seed:", seed[0], str(seed[1])[:120])
+            "content": base64.b64encode(b"build/\n*.o\n*.tmp\n").decode()})
+        print("seed:", s)
         st, ref = api("GET", "/repos/%s/%s/git/ref/heads/%s" % (OWNER, REPO, BRANCH))
         if st == 200:
             parent = ref["object"]["sha"]
@@ -90,11 +90,9 @@ def main():
             if st2 == 200:
                 base_tree = cm["tree"]["sha"]
         else:
-            print("still no branch:", st, str(ref)[:200])
+            print("no branch:", st, str(ref)[:200])
             return 1
 
-    # 4) 逐个上传 blob（并行 4 线程）
-    from concurrent.futures import ThreadPoolExecutor
     entries = [None] * len(files)
 
     def up(i):
@@ -117,24 +115,122 @@ def main():
         print("tree fail", st, str(tr)[:300])
         return 1
 
-    msg = "pe_snow: sources + actions workflow (%s)" % time.strftime("%Y-%m-%d %H:%M:%S")
-    commit_body = {"message": msg, "tree": tr["sha"]}
+    msg = "pe_snow: %s" % time.strftime("%Y-%m-%d %H:%M:%S")
+    body = {"message": msg, "tree": tr["sha"]}
     if parent:
-        commit_body["parents"] = [parent]
-    st, cm = api("POST", "/repos/%s/%s/git/commits" % (OWNER, REPO), commit_body)
+        body["parents"] = [parent]
+    st, cm = api("POST", "/repos/%s/%s/git/commits" % (OWNER, REPO), body)
     if st >= 300:
         print("commit fail", st, str(cm)[:300])
         return 1
-
     st, rf = api("PATCH", "/repos/%s/%s/git/refs/heads/%s" % (OWNER, REPO, BRANCH),
                  {"sha": cm["sha"], "force": True})
-    print("push:", st, (rf if st < 300 else str(rf)[:300]))
-    if st >= 300:
-        return 1
+    print("push:", st)
     print("COMMIT_SHA=" + cm["sha"])
-    print("REPO=https://github.com/%s/%s" % (OWNER, REPO))
+    return 0
+
+
+def latest_run():
+    st, d = api("GET", "/repos/%s/%s/actions/runs?per_page=1" % (OWNER, REPO))
+    if st != 200 or not d.get("workflow_runs"):
+        print("no runs", st, str(d)[:200])
+        return None
+    return d["workflow_runs"][0]
+
+
+def cmd_status(wait=0):
+    r = latest_run()
+    if not r:
+        return 1
+    rid = r["id"]
+    print("RUN", rid, r["status"], r.get("conclusion"), r["head_sha"][:8])
+    t0 = time.time()
+    while wait and r["status"] != "completed" and time.time() - t0 < wait:
+        time.sleep(12)
+        st, r = api("GET", "/repos/%s/%s/actions/runs/%d" % (OWNER, REPO, rid))
+        print(" ", r["status"], r.get("conclusion"), flush=True)
+    st, d = api("GET", "/repos/%s/%s/actions/runs/%d/jobs" % (OWNER, REPO, rid))
+    for j in d.get("jobs", []):
+        print("JOB", j["id"], j["conclusion"])
+        for s in j["steps"]:
+            print("   ", s["number"], s["name"], s["conclusion"])
+    return 0 if r.get("conclusion") == "success" else 2
+
+
+def cmd_log(lines=120):
+    r = latest_run()
+    if not r:
+        return 1
+    rid = r["id"]
+    st, d = api("GET", "/repos/%s/%s/actions/runs/%d/jobs" % (OWNER, REPO, rid))
+    for j in d.get("jobs", []):
+        st, t = api("GET", "/repos/%s/%s/actions/jobs/%d/logs" % (OWNER, REPO, j["id"]), raw=True)
+        if st != 200:
+            print("log fail", j["id"], st, str(t)[:200])
+            continue
+        ls = t.splitlines()
+        print("===== JOB %d (%s) tail %d =====" % (j["id"], j["conclusion"], lines))
+        print("\n".join(ls[-lines:]))
+    return 0
+
+
+def cmd_pull(out="build"):
+    r = latest_run()
+    if not r:
+        return 1
+    rid = r["id"]
+    st, d = api("GET", "/repos/%s/%s/actions/runs/%d/artifacts" % (OWNER, REPO, rid))
+    arts = d.get("artifacts", [])
+    if not arts:
+        print("no artifacts")
+        return 1
+    os.makedirs(out, exist_ok=True)
+    for a in arts:
+        print("artifact:", a["name"], a["size_in_bytes"])
+        url = a["archive_download_url"]
+        req = urllib.request.Request(url, headers={
+            "Authorization": "Bearer " + TOKEN, "User-Agent": "agentpad-pe_snow"})
+        try:
+            blob = urllib.request.urlopen(req, timeout=120, context=CTX).read()
+        except Exception as e:
+            print("download fail", e)
+            continue
+        zf = zipfile.ZipFile(io.BytesIO(blob))
+        for n in zf.namelist():
+            print("  ", n, zf.getinfo(n).file_size)
+            if n.endswith(".so"):
+                p = os.path.join(out, os.path.basename(n))
+                with open(p, "wb") as f:
+                    f.write(zf.read(n))
+                print("  saved ->", p)
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    if not TOKEN:
+        print("NO_TOKEN")
+        sys.exit(1)
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "push"
+    if cmd == "push":
+        sys.exit(cmd_push())
+    elif cmd == "status":
+        w = int(sys.argv[2]) if len(sys.argv) > 2 else 0
+        sys.exit(cmd_status(w))
+    elif cmd == "log":
+        sys.exit(cmd_log(int(sys.argv[2]) if len(sys.argv) > 2 else 120))
+    elif cmd == "pull":
+        sys.exit(cmd_pull(sys.argv[2] if len(sys.argv) > 2 else "build"))
+    elif cmd == "all":
+        rc = cmd_push()
+        if rc:
+            sys.exit(rc)
+        time.sleep(6)
+        rc = cmd_status(600)
+        if rc == 0:
+            cmd_pull("build")
+        else:
+            cmd_log(150)
+        sys.exit(rc)
+    else:
+        print("unknown cmd", cmd)
+        sys.exit(1)
