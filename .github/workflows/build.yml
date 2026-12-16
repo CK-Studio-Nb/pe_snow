@@ -11,22 +11,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Android NDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install NDK
+      - name: Install Android NDK (direct download, no sdkmanager)
         run: |
-          sdkmanager --install "ndk;27.2.12479018" >/dev/null 2>&1 || true
-          ls "$ANDROID_SDK_ROOT/ndk"
+          set -e
+          NDK_VER=r27c
+          URL="https://dl.google.com/android/repository/android-ndk-${NDK_VER}-linux.zip"
+          echo "downloading $URL"
+          curl -fsSL -o /tmp/ndk.zip "$URL"
+          ls -l /tmp/ndk.zip
+          unzip -q /tmp/ndk.zip -d /opt
+          NDKDIR=$(ls -d /opt/android-ndk-* | head -1)
+          echo "NDK=$NDKDIR"
+          echo "NDK=$NDKDIR" >> "$GITHUB_ENV"
+          ls "$NDKDIR/toolchains/llvm/prebuilt/linux-x86_64/bin" | head -20
 
       - name: Build libpe_snow.so (arm64-v8a)
         run: |
           set -x
-          NDKDIR=$(ls -d "$ANDROID_SDK_ROOT"/ndk/* | head -1)
-          echo "NDK=$NDKDIR"
           chmod +x scripts/build.sh || true
-          NDK="$NDKDIR" bash scripts/build.sh
+          NDK="$NDK" bash scripts/build.sh
           ls -l build/
+          file build/libpe_snow.so || true
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
